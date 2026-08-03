@@ -1,0 +1,25 @@
+{
+  "branches": {
+    "coverage": "-",
+    "missed": 0,
+    "total": 0
+  },
+  "functions": {
+    "coverage": "71.64%",
+    "missed": 1348,
+    "total": 4753
+  },
+  "generated_at": "2026-08-03T06:58:37Z",
+  "lines": {
+    "coverage": "75.58%",
+    "missed": 9554,
+    "total": 39123
+  },
+  "package": "workspace",
+  "regions": {
+    "coverage": "74.74%",
+    "missed": 13801,
+    "total": 54639
+  },
+  "run_url": "https://github.com/Jason-Chen615/AgentEnv/actions/runs/30790551508"
+}
