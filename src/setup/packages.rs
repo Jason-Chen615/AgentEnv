@@ -260,6 +260,9 @@ fn distro_from_id(id: &str) -> Option<Distro> {
         "debian" => Some(Distro::Debian),
         "centos" | "centos-stream" | "tencentos" => Some(Distro::Centos),
         "rhel" | "redhat" | "redhatenterpriseserver" => Some(Distro::Rhel),
+        // openEuler is RPM-based and has no rhel/centos ID_LIKE; classify it as
+        // the CentOS family so it uses dnf + libaio/iproute package mappings.
+        "openeuler" => Some(Distro::Centos),
         "arch" | "manjaro" => Some(Distro::Arch),
         _ => None,
     }
@@ -528,6 +531,14 @@ mod tests {
     fn parses_rhel_like_os_release() {
         let os_release = "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n";
         assert_eq!(os_release_distro(os_release), Some(Distro::Rhel));
+    }
+
+    #[test]
+    fn parses_openeuler_os_release_as_centos_family() {
+        // openEuler ships ID="openEuler" (mixed case) and typically no ID_LIKE;
+        // it must be classified as the CentOS/RPM family so dnf is used.
+        let os_release = "ID=\"openEuler\"\nVERSION_ID=\"24.03\"\n";
+        assert_eq!(os_release_distro(os_release), Some(Distro::Centos));
     }
 
     #[test]

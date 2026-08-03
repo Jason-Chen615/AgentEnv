@@ -13,6 +13,7 @@
 - [Docker Compose (Multi-Node Simulation)](./deployment/docker-compose.md)
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
+- [openEuler 24.03 (Source Build, Single Node)](./deployment/openeuler-24.03.md)
 
 # Configuration
 
