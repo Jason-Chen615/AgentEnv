@@ -7,19 +7,19 @@
   "functions": {
     "coverage": "71.64%",
     "missed": 1348,
-    "total": 4753
+    "total": 4754
   },
-  "generated_at": "2026-08-03T06:58:37Z",
+  "generated_at": "2026-08-03T07:18:29Z",
   "lines": {
-    "coverage": "75.58%",
-    "missed": 9554,
-    "total": 39123
+    "coverage": "75.60%",
+    "missed": 9547,
+    "total": 39129
   },
   "package": "workspace",
   "regions": {
-    "coverage": "74.74%",
-    "missed": 13801,
-    "total": 54639
+    "coverage": "74.76%",
+    "missed": 13794,
+    "total": 54650
   },
-  "run_url": "https://github.com/Jason-Chen615/AgentEnv/actions/runs/30790551508"
+  "run_url": "https://github.com/Jason-Chen615/AgentEnv/actions/runs/30792739531"
 }
