@@ -1,13 +1,19 @@
 # openEuler 24.03（源码原生编译，单节点）
 
-本文是一份**可逐步执行**的部署手册，面向在一台 **openEuler 24.03（x86_64）** 服务器上，
+本文是一份**可逐步执行**的部署手册，面向在一台 **openEuler 24.03** 服务器上，
 以**源码原生编译**方式部署 **单节点** AgentENV。它不使用 Docker，也不部署 gateway/scheduler
-分布式控制面。
+分布式控制面。支持 **x86_64** 与 **aarch64（鲲鹏 Kunpeng 等 ARM64）** 两种架构，但 aarch64
+需要额外准备若干本地运行时资产（见 [aarch64 / 鲲鹏适配](#aarch64--鲲鹏-kunpeng-适配arm64-必读)）。
 
-> 官方 [Manual Compile (Single Node)](./manual-compile.md) 假设的宿主机是 Ubuntu 24.04。
-> openEuler 不是 AgentENV 内置识别的发行版，需要先打一个很小的代码补丁（见
-> [第 4 步](#4-获取源码并打补丁)），否则 server 启动时会直接报
-> `unsupported Linux distribution`。
+> **两个必读前提：**
+>
+> 1. **发行版补丁**：官方 [Manual Compile (Single Node)](./manual-compile.md) 假设宿主机是
+>    Ubuntu 24.04。openEuler 不是 AgentENV 内置识别的发行版，需要先打一个很小的代码补丁
+>    （见 [第 4 步](#4-获取源码并打补丁)），否则 server 启动时会直接报
+>    `unsupported Linux distribution`。
+> 2. **ARM64 移植**：AgentENV 目前**没有官方发布的 ARM64 运行时资产包**。代码支持 aarch64，
+>    但托管下载的 guest 内核等资产以 x86_64 为中心。若你的机器是鲲鹏 ARM64，请在动手前先读完
+>    [aarch64 / 鲲鹏适配](#aarch64--鲲鹏-kunpeng-适配arm64-必读) 一节——它是本机能否跑起来的关键。
 
 ---
 
@@ -41,53 +47,265 @@ fork / 复用沙箱。核心子系统：
 ### 0.1 架构
 
 ```bash
-uname -m        # 必须是 x86_64
+uname -m        # x86_64 或 aarch64 皆可
 ```
+
+- **x86_64**：托管运行时资产齐全，可直接按本文走。
+- **aarch64（鲲鹏 Kunpeng 等 ARM64）**：代码支持，但**托管 guest 内核只有 x86_64**，
+  且部分资产的 ARM64 包需自行核实。**请务必先读**
+  [aarch64 / 鲲鹏适配](#aarch64--鲲鹏-kunpeng-适配arm64-必读)（在第 7 步之前完成其中的资产探测与本地覆盖配置）。
 
 ### 0.2 CPU 虚拟化 + KVM
 
 ```bash
 ls -l /dev/kvm                 # 存在即可
-lsmod | grep kvm               # 应看到 kvm 与 kvm_intel / kvm_amd
+lsmod | grep kvm               # x86_64 应看到 kvm + kvm_intel/kvm_amd；aarch64 通常内建，可能无独立模块
 ```
 
-若 `/dev/kvm` 不存在：在 BIOS/UEFI 中开启 Intel VT-x 或 AMD-V，然后：
-
-```bash
-sudo modprobe kvm_intel        # Intel CPU
-# 或
-sudo modprobe kvm_amd          # AMD CPU
-```
+- **x86_64**：若 `/dev/kvm` 不存在，在 BIOS/UEFI 中开启 Intel VT-x 或 AMD-V，然后：
+  ```bash
+  sudo modprobe kvm_intel        # Intel CPU
+  # 或
+  sudo modprobe kvm_amd          # AMD CPU
+  ```
+- **aarch64（鲲鹏）**：KVM 通常已内建进内核，`/dev/kvm` 直接存在，`lsmod` 可能看不到独立
+  `kvm` 模块，属正常。只要 `ls -l /dev/kvm` 有设备即可。若不存在，检查固件是否开启虚拟化，
+  并确认内核带 `CONFIG_KVM=y`（`grep CONFIG_KVM= "/boot/config-$(uname -r)"`）。
 
 若是云主机，需确认实例规格支持**嵌套虚拟化**。
 
 ### 0.3 ublk 内核模块（最大风险点）
 
-AgentENV 的块设备依赖 Linux `ublk` 驱动。**没有它本方案无法继续。**
+AgentENV 的块设备依赖 Linux `ublk` 驱动（`ublk_drv`）。**没有它本方案无法继续。**
+server 启动时会校验 `/dev/ublk-control` 可读写，缺失即 `bail`。
+
+先探测当前内核对 ublk 的支持情况：
 
 ```bash
+# 1) 运行内核是否编译了 ublk
+grep -i CONFIG_BLK_DEV_UBLK "/boot/config-$(uname -r)"
+# 2) 尝试加载模块
 sudo modprobe ublk_drv
-ls -l /dev/ublk-control        # 加载成功后应出现该设备
+# 3) 加载成功后应出现控制设备
+ls -l /dev/ublk-control
 ```
 
-- 若报 `modprobe: FATAL: Module ublk_drv not found`：
-  openEuler 24.03 默认内核为 6.6 系，`ublk_drv` 可能未随内核发布。依次尝试：
-  1. 安装内核附加模块包（不同镜像源名称可能不同）：
-     ```bash
-     sudo dnf install -y "kernel-modules-extra-$(uname -r)" || \
-     sudo dnf install -y kernel-modules-extra
-     sudo modprobe ublk_drv
-     ```
-  2. 若仍不可用，升级到带 `CONFIG_BLK_DEV_UBLK=m` 的内核（AgentENV 上游建议 **6.8+**），
-     重启后再 `modprobe ublk_drv`。
-  3. 验证内核是否编译了 ublk：
-     ```bash
-     grep -i CONFIG_BLK_DEV_UBLK "/boot/config-$(uname -r)"
-     ```
-- 确认可用后，模块的持久化加载会由后续 `server --setup-host` 自动处理
-  （写入 `/etc/modules-load.d/aenv-ublk.conf`）。
+根据第 1 步的输出，会落到下面三种情况之一：
+
+#### 情况 A：`CONFIG_BLK_DEV_UBLK=m`（已编译为模块）—— 最省事
+
+`modprobe ublk_drv` 应直接成功，`/dev/ublk-control` 出现即可。若 `modprobe` 报
+`Module ublk_drv not found`（模块文件缺失），补装内核模块包后重试：
+
+```bash
+sudo dnf install -y "kernel-modules-extra-$(uname -r)" || \
+sudo dnf install -y kernel-modules-extra
+sudo modprobe ublk_drv
+```
+
+#### 情况 B：`CONFIG_BLK_DEV_UBLK=y`（已内建）
+
+无需 `modprobe`，`/dev/ublk-control` 应本就存在，直接进入第 0.2 之后的步骤。
+
+#### 情况 C：`CONFIG_BLK_DEV_UBLK is not set`（未编译）—— 鲲鹏机器的典型情况
+
+内核**根本没有编译 ublk**，`modprobe` 一定失败。openEuler 24.03 的 6.6 内核默认即如此。
+有两条修复路径，**任选其一**（本机拿不准时两条都可以试，最终以 `/dev/ublk-control` 出现为准）：
+
+**路径 C-1：为当前内核外挂编译 `ublk_drv` 模块（不换内核，风险最低）**
+
+ublk 驱动在 Linux 6.0+ 主线已存在（openEuler 6.6 内核含其源码），只是发行版没开启编译。
+可用当前内核的头文件把它单独编成一个 out-of-tree 模块。
+
+```bash
+# 安装与运行内核精确匹配的头文件/构建依赖
+sudo dnf install -y "kernel-devel-$(uname -r)" "kernel-headers-$(uname -r)" \
+  gcc make elfutils-libelf-devel
+# 确认头文件目录存在（Makefile 会用到）
+ls -d "/lib/modules/$(uname -r)/build"
+```
+
+> 若 `kernel-devel-$(uname -r)` 在源里找不到，说明当前运行内核与仓库内核版本不一致，
+> 优先改用**路径 C-2**（换成源里有配套 devel 包的内核），否则无法编译匹配模块。
+
+拿到与内核同版本的 ublk 驱动源码 `ublk_drv.c`（两种来源都行）：
+
+- 首选：openEuler 内核源码树里对应版本的 `drivers/block/ublk_drv.c`（用 `dnf download --source kernel`
+  或从 openEuler 代码仓取与 `uname -r` 对应的 tag）。
+- 或：Linux 主线对应小版本的 `drivers/block/ublk_drv.c`（须与本机 6.6.x 的 UAPI 匹配，
+  头文件 `include/uapi/linux/ublk_cmd.h` 一般已随内核头文件安装）。
+
+用一个最小的外部模块 Makefile 编译并安装：
+
+```bash
+mkdir -p ~/ublk-oot && cd ~/ublk-oot
+# 把与内核匹配的 ublk_drv.c 放到本目录
+cat > Makefile <<'EOF'
+obj-m := ublk_drv.o
+KDIR  := /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+EOF
+make
+# 安装到当前内核的模块目录并刷新依赖
+sudo install -m 0644 ublk_drv.ko "/lib/modules/$(uname -r)/extra/ublk_drv.ko"
+sudo depmod -a
+sudo modprobe ublk_drv
+ls -l /dev/ublk-control
+```
+
+> 注意：out-of-tree 模块与内核版本强绑定。**每次内核升级后需针对新内核重新编译**
+> （否则重启后 `modprobe` 会失败）。若开启了 Secure Boot，未签名模块会被拒绝加载——
+> 需为模块签名或在固件中关闭 Secure Boot。
+
+**路径 C-2：换用带 `CONFIG_BLK_DEV_UBLK=m` 的内核（一劳永逸，但改动大）**
+
+升级/更换到一个开启了 ublk 的内核（AgentENV 上游建议 **6.8+**），重启后模块即可直接加载。
+
+```bash
+# 探索源里可用的内核版本（不同 mirror/仓库差异较大）
+dnf list --available "kernel*" | grep -Ei 'kernel(-core)?\.' | sort -u
+# 安装选定内核后，务必先确认它开启了 ublk（示例：装完还没重启时检查其 config）
+# 找到新内核版本号 NEWVER 后：
+grep -i CONFIG_BLK_DEV_UBLK "/boot/config-<NEWVER>"
+# 设为默认并重启
+sudo grubby --set-default "/boot/vmlinuz-<NEWVER>"     # 或用 grub2-set-default
+sudo reboot
+# 重启后：
+uname -r
+sudo modprobe ublk_drv && ls -l /dev/ublk-control
+```
+
+> 换内核在鲲鹏物理机上属于**较高风险**操作（可能影响网卡/RAID/固件驱动的兼容性）。
+> 换前请确认新内核在本机能正常引导并识别关键硬件，保留旧内核作为回退启动项。
+
+#### 确认可用后
+
+无论走哪条路径，只要 `/dev/ublk-control` 能出现且可读写即达标。模块的**持久化加载**
+会由后续 `server --setup-host` 自动处理（写入 `/etc/modules-load.d/aenv-ublk.conf` +
+udev 规则）。注意 `--setup-host` 只做「加载 + 持久化 modprobe」，**不会替你编译或安装内核**；
+情况 C 的编译/换核必须在跑 `--setup-host` 之前完成。
 
 ---
+
+## aarch64 / 鲲鹏 Kunpeng 适配（ARM64 必读）
+
+> **仅 aarch64 机器需要本节。x86_64 可整节跳过。**
+
+AgentENV 的代码是架构中立的（`detect_arch()` 同时接受 `x86_64` 与 `aarch64`），真正的坑在
+**托管运行时资产**：`config/deps_manifest.toml` 里的下载地址大多是为 x86_64 准备的。逐项情况如下：
+
+| 资产 | manifest 现状（aarch64 视角） | 结论 |
+| --- | --- | --- |
+| **guest 内核** `[kernel]` | URL 无 `{arch}` 占位符，只有单个 x86_64 `vmlinux` | **必然不可用**，必须本地覆盖，自备 aarch64 内核 |
+| **Firecracker** `[firecracker]` | URL 含 `{arch}`，会请求 `...-aarch64.tgz` | 是否存在**需探测**；缺则本地覆盖 |
+| **overlaybd** `[overlaybd]` | 打补丁后回退到 `ubuntu1.22.04.{arch}.deb`（即 `...aarch64.deb`） | 是否存在**需探测**；缺则本地覆盖 |
+| **tools 镜像** `[tools]` | ghcr.io OCI 镜像，靠多架构 manifest | 需含 `linux/arm64`；**需探测** |
+| **regctl** `[regclient]` | URL 含 `{arch}`，`aarch64→arm64`，上游有 arm64 版 | 一般可用 |
+
+处理顺序：**先探测（0.A）→ 再对缺失项做本地覆盖（0.B）**。全部落实后，第 7 步的
+`--setup-only` 才能顺利拿到资产。
+
+### 0.A 探测托管 ARM64 资产是否存在
+
+在服务器上执行（需要能联网 / 走代理；`regctl` 若还没装，可先跳到第 2 步装好再回来）。
+先取几个版本号，避免手抄：
+
+```bash
+cd AgentENV   # 已 clone 的源码目录
+grep -E '^\s*(version|url|package_url)\s*=' -A0 config/deps_manifest.toml | sed -n '1,80p'
+```
+
+关键字段（以当前 manifest 为准，版本号可能已更新，请以实际文件为准）：
+
+- Firecracker：`version = "1.15.1-patch-v1"`，`url = ".../firecracker-{version}-{arch}.tgz"`
+- 内核：`version = "vmlinux-6.1.175"`（**无 `{arch}`**）
+- overlaybd：`version = "v1.0.18"`，`package_url = ".../overlaybd-1.0.18-20260710.cee2186.{target}.deb"`
+- tools：`url = "ghcr.io/zlzgithub-0801/agentenv-tools:{version}"`，`version = 0.1.0`
+
+**探测 1 — Firecracker aarch64 包是否存在**（HEAD 请求看 HTTP 状态）：
+
+```bash
+FC_VER="1.15.1-patch-v1"   # 以 manifest 实际 version 为准
+FC_URL="https://pub-4ee15c400f554ab7a9eac3f5bc8f53de.r2.dev/firecracker-${FC_VER}-aarch64.tgz"
+curl -fsSIL "$FC_URL" -o /dev/null && echo "OK: firecracker aarch64 存在" || echo "MISSING: 需本地覆盖"
+```
+
+**探测 2 — overlaybd aarch64 `.deb` 是否存在**（打补丁后回退目标为 `ubuntu1.22.04.aarch64`）：
+
+```bash
+OBD_DEB="overlaybd-1.0.18-20260710.cee2186.ubuntu1.22.04.aarch64.deb"   # 以 manifest 实际文件名为准
+# package_url 的目录部分 + 上面的文件名，拼出完整 URL 后：
+curl -fsSIL "<overlaybd-package_url-目录>/${OBD_DEB}" -o /dev/null \
+  && echo "OK: overlaybd aarch64 存在" || echo "MISSING: 需本地覆盖"
+```
+
+**探测 3 — tools OCI 镜像是否含 linux/arm64**（需已装 `regctl`，见第 2 步）：
+
+```bash
+regctl manifest get --platform linux/arm64 ghcr.io/zlzgithub-0801/agentenv-tools:0.1.0 \
+  && echo "OK: tools 含 arm64" || echo "MISSING: 需自建/替换 tools 镜像"
+```
+
+**探测 4 — regctl arm64**（一般可用，`--setup-only` 会自动下载 `regctl-linux-arm64`，无需手动）。
+
+**探测 5 — guest 内核**：manifest 无 `{arch}`，**无需探测，直接判定不可用**——必做本地覆盖（见 0.B）。
+
+把 5 项结果记下：凡是 `MISSING` 的，都在 0.B 里配置本地覆盖。
+
+### 0.B 用本地覆盖配置缺失的 aarch64 资产
+
+`--setup-only` 对每个资产都支持「本地路径覆盖」：一旦在 `config.toml` 里给出显式路径，
+server 会校验该文件存在并直接使用，**跳过下载**。相关配置键：
+
+| 资产 | 配置键（在 `config.toml`） | 覆盖值 |
+| --- | --- | --- |
+| guest 内核（**必填**） | `[kernel] image_path` | 自备的 aarch64 内核镜像绝对路径 |
+| Firecracker | `[firecracker] binary_path` | 自备的 aarch64 `firecracker` 二进制绝对路径 |
+| overlaybd | `[overlaybd] package_url` | 指向可访问的 aarch64 `.deb`（本地 `file://` 或内网 URL） |
+| tools 驱动镜像 | `[tools] drive_path` | 自备的 tools ext4 驱动镜像绝对路径 |
+
+> `regctl` 无需覆盖（上游有 arm64 版，自动下载）。
+
+**（内核，必做）** Firecracker on ARM64 需要 **`Image` 格式的 aarch64 guest 内核**
+（不是 x86_64 的 `vmlinux`）。可从 Firecracker 官方 CI 资产获取匹配版本的 aarch64
+`vmlinux`/`Image`，或用 Firecracker 推荐的内核配置自行编译。放到本机后：
+
+```toml
+[kernel]
+image_path = "/var/lib/aenv/assets/aarch64/vmlinux-aarch64"
+```
+
+**（Firecracker，缺失时）** 放置 aarch64 `firecracker` 二进制并置可执行：
+
+```toml
+[firecracker]
+binary_path = "/var/lib/aenv/assets/aarch64/firecracker"
+```
+
+**（overlaybd，缺失时）** 指向一个可访问的 aarch64 `.deb`（本地文件用 `file://` 绝对路径）。
+`[overlaybd]` 下的 `version` 为必填项，请与 manifest 保持一致：
+
+```toml
+[overlaybd]
+version = "v1.0.18"   # 与 config/deps_manifest.toml 的 [overlaybd] version 一致
+package_url = "file:///var/lib/aenv/assets/aarch64/overlaybd-aarch64.deb"
+```
+
+**（tools，缺失时）** 若 ghcr.io 镜像不含 arm64，需自备一个 aarch64 的 tools ext4 驱动镜像。
+`drive_path` 必须与 `version` 一起给出（否则驱动无法被导入到版本化依赖目录）：
+
+```toml
+[tools]
+version = "0.1.0"     # 与 config/deps_manifest.toml 的 [tools] version 一致
+drive_path = "/var/lib/aenv/assets/aarch64/tools-aarch64.ext4"
+```
+
+> 建议把这些自备资产统一放在 `/var/lib/aenv/assets/aarch64/` 下，属主设为 `aenv`。
+> 覆盖项写入的是**第 6.3 步安装的那个** `config.toml`（`/var/lib/aenv/config/config.toml`），
+> 需在第 7 步 `--setup-only` **之前**改好。凡未被覆盖的资产，`--setup-only` 仍会照常联网下载。
 
 ## 1. 配置镜像 / 代理
 
@@ -178,12 +396,21 @@ command -v dpkg-deb        # 必须能找到
 
 ```bash
 UMOCI_VER="v0.4.7"   # 取 opencontainers/umoci 的稳定 release
+case "$(uname -m)" in
+  x86_64)  UMOCI_ARCH=amd64 ;;
+  aarch64) UMOCI_ARCH=arm64 ;;
+  *) echo "unsupported arch"; exit 1 ;;
+esac
 sudo curl -fL \
-  "https://github.com/opencontainers/umoci/releases/download/${UMOCI_VER}/umoci.amd64" \
+  "https://github.com/opencontainers/umoci/releases/download/${UMOCI_VER}/umoci.${UMOCI_ARCH}" \
   -o /usr/local/bin/umoci
 sudo chmod +x /usr/local/bin/umoci
 command -v umoci           # 必须能找到
 ```
+
+> **aarch64 注意**：`umoci` 的 arm64 release 资产在部分版本中可能缺失。若 `umoci.arm64`
+> 下载失败，改用发行版包（`dnf install -y umoci`，若源里有）或用 Go 自行编译
+> （`go install github.com/opencontainers/umoci/cmd/umoci@latest`）。
 
 > **重要**：`umoci` 与 `dpkg-deb` 必须在运行 `--setup-only`（第 7 步）**之前**就绪，
 > 否则 `server` 的依赖校验会因为在 dnf 中找不到这些命令对应的包而报错退出。
@@ -262,6 +489,10 @@ make release
 > 资源紧张时可分步构建：
 > `make build-server-release && make build-aenv-release && make build-ublk PROFILE=release`。
 
+> **aarch64**：在鲲鹏机器上**原生构建**即产出 aarch64 二进制，无需交叉编译；
+> `make ci-deps` 会自动拉取匹配的 `protoc`（arm64）。这一步只编译 AgentENV 自身，
+> 与前面 0.B 里自备的运行时资产（内核/firecracker/overlaybd/tools）是两回事。
+
 构建产物：
 
 - `target/release/server` — 主服务进程
@@ -307,12 +538,19 @@ device_type=overlaybd`、`[snapshot] repository_backend=posix_fs`、
 `[image.resolver] default_image=ubuntu:24.04`。监听地址由环境变量 `API_ADDR` 控制
 （默认 `0.0.0.0:8000`，建议改为 `127.0.0.1:8000` 或内网地址）。
 
+> **aarch64**：这一步之后、第 7 步之前，把 0.B 里得到的本地覆盖键（`[kernel] image_path` 等）
+> 写入这份 `/var/lib/aenv/config/config.toml`。
+
 ---
 
 ## 7. 一次性主机 provisioning（需 root）
 
 先 `--setup-only` 下载运行时资产，再 `--setup-host` 配置 KVM / ublk / 网络。**两步都要透传代理
-环境变量**（用 `sudo -E` 或在命令行内联赋值）：
+环境变量**（用 `sudo -E` 或在命令行内联赋值）。
+
+> **aarch64 前提**：执行 `--setup-only` 前，必须已按
+> [aarch64 / 鲲鹏适配](#aarch64--鲲鹏-kunpeng-适配arm64-必读) 的 0.B 在 `config.toml` 里
+> 配好所有 `MISSING` 资产的本地覆盖（内核为必填项），否则本步会因下载不到 aarch64 资产而失败。
 
 ```bash
 # 7.1 下载运行时资产（firecracker / 内核 / tools / overlaybd / regctl）
@@ -442,6 +680,10 @@ aenv start ubuntu
 | `unsupported overlaybd release target` | A2/A3 未生效（`os_id` 未小写化或未加入 `openeuler` 回退分支）。 |
 | 依赖校验报缺 `umoci` / `dpkg-deb` | 第 2.3 步未在 `--setup-only` 之前装好这两个命令。 |
 | `/dev/ublk-control` 打不开 | `ublk_drv` 未加载，或 udev 规则未生效；重跑 `--setup-host`，必要时重登会话/重启 udev。 |
+| `modprobe ublk_drv` 报 `Module not found` / `CONFIG_BLK_DEV_UBLK is not set` | 内核未编译 ublk（鲲鹏典型）；按 §0.3 情况 C 走外挂模块（C-1）或换内核（C-2）。 |
+| aarch64：`--setup-only` 下载内核/firecracker 失败 | 托管资产无 aarch64 版；按 §0.B 在 `config.toml` 配好 `image_path`/`binary_path` 等本地覆盖。 |
+| aarch64：VM 起不来 / guest 内核无法引导 | `[kernel] image_path` 指向的不是 aarch64 `Image` 格式内核；换用匹配 Firecracker 的 aarch64 内核。 |
+| aarch64：tools 相关拉取失败 | ghcr.io 镜像无 `linux/arm64`；自备 aarch64 tools 驱动镜像并配 `[tools] drive_path`。 |
 | `/dev/kvm` 不可用 / 权限不足 | `aenv` 未加入 `kvm` 组；确认 `--setup-host` 已执行，服务重启后生效。 |
 | 首次下载卡住 / 超时 | 代理环境变量未透传给运行 `--setup-only` 的 shell 或 systemd 服务（`/etc/default/aenv`）。 |
 | 服务起不来但无明显报错 | `sudo journalctl -u aenv -e` 查看 setup 阶段的具体 `bail` 信息。 |
