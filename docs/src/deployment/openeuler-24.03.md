@@ -270,12 +270,12 @@ server 会校验该文件存在并直接使用，**跳过下载**。相关配置
 > `regctl` 无需覆盖（上游有 arm64 版，自动下载）。
 
 **（内核，必做）** Firecracker on ARM64 需要 **`Image` 格式的 aarch64 guest 内核**
-（不是 x86_64 的 `vmlinux`）。可从 Firecracker 官方 CI 资产获取匹配版本的 aarch64
-`vmlinux`/`Image`，或用 Firecracker 推荐的内核配置自行编译。放到本机后：
+（不是 x86_64 的 `vmlinux`）。获取/编译该内核的完整分步方案见
+[aarch64 Guest Kernel 制备](./aarch64-guest-kernel.md)。放到本机后：
 
 ```toml
 [kernel]
-image_path = "/var/lib/aenv/assets/aarch64/vmlinux-aarch64"
+image_path = "/var/lib/aenv/assets/aarch64/guest-Image-6.1"
 ```
 
 **（Firecracker，缺失时）** 放置 aarch64 `firecracker` 二进制并置可执行：

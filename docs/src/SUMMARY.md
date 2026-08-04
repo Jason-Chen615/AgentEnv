@@ -14,6 +14,7 @@
 - [Kubernetes (Multi-Node)](./deployment/kubernetes.md)
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
 - [openEuler 24.03 (Source Build, Single Node)](./deployment/openeuler-24.03.md)
+- [aarch64 Guest Kernel (Kunpeng / ARM64)](./deployment/aarch64-guest-kernel.md)
 
 # Configuration
 
