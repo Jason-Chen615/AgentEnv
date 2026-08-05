@@ -318,13 +318,18 @@ impl FirecrackerInstance {
         path_on_host: &Path,
         is_root_device: bool,
         read_only: bool,
-        direct: bool,
+        _direct: bool,
         io_engine: IoEngine,
     ) -> Result<()> {
         let mut drive = Drive::new(drive_id.to_string(), is_root_device);
         drive.path_on_host = Some(path_on_host.to_string_lossy().into_owned());
         drive.is_read_only = Some(read_only);
-        drive.direct = Some(direct);
+        // NOTE: The `direct` (O_DIRECT) field is intentionally not sent. The
+        // real Firecracker v1.15.1 `/drives` API does not accept `direct`; it
+        // was superseded upstream by `cache_type`. Sending it yields a 400
+        // ("unknown field `direct`"). We keep the `_direct` parameter so the
+        // call sites are unchanged, but drives use Firecracker's default host
+        // page cache behavior. Wire `cache_type` here if O_DIRECT is needed.
         drive.io_engine = Some(io_engine);
         let path = format!("/drives/{}", drive_id);
         self.client
