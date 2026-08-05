@@ -486,12 +486,13 @@ impl NetworkManager {
             "iptables-save",
             "iptables-save",
             &[],
-            // Legacy iptables backend needs CAP_SYS_ADMIN to read the tables;
-            // mirror the delegation used for iptables-restore so this probe is
-            // not silently skipped on legacy-only hosts.
+            // Legacy iptables (libiptc) opens an AF_INET/SOCK_RAW socket to read
+            // the tables, which the kernel gates on CAP_NET_RAW; mirror the
+            // delegation used for iptables-restore so this probe is not silently
+            // skipped on legacy-only hosts.
             &[
                 crate::privileges::CAP_NET_ADMIN,
-                crate::privileges::CAP_SYS_ADMIN,
+                crate::privileges::CAP_NET_RAW,
             ],
             &firewall_conflict_patterns,
             "detected iptables rules referencing AgentENV interfaces or network ranges; sandbox traffic may be redirected, filtered, or rewritten by another program",

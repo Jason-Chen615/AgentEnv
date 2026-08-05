@@ -618,8 +618,8 @@ EnvironmentFile=/etc/default/aenv
 ExecStart=/usr/local/bin/server
 RuntimeDirectory=aenv
 RuntimeDirectoryMode=0750
-AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
 NoNewPrivileges=true
 UMask=0027
 LimitNOFILE=1048576
@@ -644,7 +644,15 @@ sudo systemctl enable --now aenv
 ```
 
 > **备选（无 systemd 或调试用）**：可用 `scripts/run-with-capabilities.sh`（内部用 `setpriv`
-> 以 `aenv` 用户 + `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` 直接前台运行 server）。
+> 以 `aenv` 用户 + `CAP_NET_ADMIN`/`CAP_NET_RAW`/`CAP_SYS_ADMIN` 直接前台运行 server）。
+
+> **为什么需要 `CAP_NET_RAW`（legacy iptables 必读）**：openEuler + Docker/K8s 环境通常锁定
+> **legacy iptables 后端**（`iptables --version` 显示 `(legacy)`）。legacy 的 libiptc 在初始化
+> `filter`/`nat` 表时会先开一个 `AF_INET`/`SOCK_RAW` 裸 socket 读取表信息，内核对裸 socket 的门槛是
+> `CAP_NET_RAW`。server 以非 root 的 `aenv` 用户运行，会把 `iptables-restore`/`iptables-save`
+> 子进程的能力集精确削到委派的那几位——缺 `CAP_NET_RAW` 就会报
+> `unable to initialize table 'filter'`，导致沙箱网络起不来。nft 后端走 netlink 只需
+> `CAP_NET_ADMIN`，所以这一位在 nft 主机上是无害的冗余。**因此三项能力缺一不可。**
 
 ---
 
@@ -685,6 +693,7 @@ aenv start ubuntu
 | aarch64：VM 起不来 / guest 内核无法引导 | `[kernel] image_path` 指向的不是 aarch64 `Image` 格式内核；换用匹配 Firecracker 的 aarch64 内核。 |
 | aarch64：tools 相关拉取失败 | ghcr.io 镜像无 `linux/arm64`；自备 aarch64 tools 驱动镜像并配 `[tools] drive_path`。 |
 | `/dev/kvm` 不可用 / 权限不足 | `aenv` 未加入 `kvm` 组；确认 `--setup-host` 已执行，服务重启后生效。 |
+| `iptables-restore ... (legacy): unable to initialize table 'filter'`（init 阶段 WARN、沙箱网络起不来） | legacy iptables 建表需 `CAP_NET_RAW` 开裸 socket，systemd unit 缺该能力。给 `AmbientCapabilities`/`CapabilityBoundingSet` 加上 `CAP_NET_RAW` 后 `daemon-reload` 重启。自检（须 `--uid=aenv`）：`systemd-run --uid=aenv --gid=aenv -p AmbientCapabilities="CAP_NET_ADMIN CAP_NET_RAW" -p NoNewPrivileges=false --wait --pipe iptables-restore --noflush <<<$'*filter\nCOMMIT'` 返回 0。注意加载 netfilter 模块、补 `CAP_SYS_ADMIN` 都无效。 |
 | 首次下载卡住 / 超时 | 代理环境变量未透传给运行 `--setup-only` 的 shell 或 systemd 服务（`/etc/default/aenv`）。 |
 | 服务起不来但无明显报错 | `sudo journalctl -u aenv -e` 查看 setup 阶段的具体 `bail` 信息。 |
 

@@ -3,11 +3,12 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-pub use linux_cap::{CAP_NET_ADMIN, CAP_SYS_ADMIN};
+pub use linux_cap::{CAP_NET_ADMIN, CAP_NET_RAW, CAP_SYS_ADMIN};
 
 fn capability_name(capability: i32) -> &'static str {
     match capability {
         CAP_NET_ADMIN => "CAP_NET_ADMIN",
+        CAP_NET_RAW => "CAP_NET_RAW",
         CAP_SYS_ADMIN => "CAP_SYS_ADMIN",
         _ => "unknown capability",
     }
@@ -21,7 +22,7 @@ fn capability_name(capability: i32) -> &'static str {
 pub fn require_runtime_capabilities() -> Result<()> {
     let sets = linux_cap::CapabilitySets::current().context("read process capability sets")?;
     let is_root = nix::unistd::Uid::effective().is_root();
-    let missing = [CAP_NET_ADMIN, CAP_SYS_ADMIN]
+    let missing = [CAP_NET_ADMIN, CAP_NET_RAW, CAP_SYS_ADMIN]
         .into_iter()
         .filter(|capability| {
             if is_root {
@@ -35,7 +36,7 @@ pub fn require_runtime_capabilities() -> Result<()> {
 
     if !missing.is_empty() {
         bail!(
-            "AENV runtime is missing required Linux capabilities: {}. Start it with CAP_NET_ADMIN and CAP_SYS_ADMIN in the inheritable, permitted, and effective sets (the installed systemd unit configures this automatically)",
+            "AENV runtime is missing required Linux capabilities: {}. Start it with CAP_NET_ADMIN, CAP_NET_RAW, and CAP_SYS_ADMIN in the inheritable, permitted, and effective sets (the installed systemd unit configures this automatically)",
             missing.join(", ")
         );
     }

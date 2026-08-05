@@ -15,12 +15,20 @@ sudo usermod -aG kvm $USER
 
 **Symptom**: Sandbox creation fails with network namespace or iptables errors.
 
-**Solution**: The server requires both `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` in
-its effective, permitted, and inheritable sets. The installed systemd unit
-configures these automatically. For a source checkout, use `make start-server`
-or `scripts/run-with-capabilities.sh <server-binary>`; do not run the whole
-server as root. Also verify that the runtime account belongs to the `kvm` group
-and can open `/dev/ublk-control`.
+**Solution**: The server requires `CAP_NET_ADMIN`, `CAP_NET_RAW`, and
+`CAP_SYS_ADMIN` in its effective, permitted, and inheritable sets. The installed
+systemd unit configures these automatically. For a source checkout, use
+`make start-server` or `scripts/run-with-capabilities.sh <server-binary>`; do not
+run the whole server as root. Also verify that the runtime account belongs to the
+`kvm` group and can open `/dev/ublk-control`.
+
+`CAP_NET_RAW` matters specifically on hosts pinned to the **legacy** iptables
+backend (`iptables --version` reports `(legacy)`, common on openEuler / RHEL hosts
+that also run Docker or Kubernetes). Legacy `libiptc` opens an `AF_INET`/`SOCK_RAW`
+socket to initialize the `filter`/`nat` tables, and the kernel gates raw sockets on
+`CAP_NET_RAW`; without it, delegated `iptables-restore`/`iptables-save` children fail
+with `unable to initialize table 'filter'`. The nft backend uses netlink and needs
+only `CAP_NET_ADMIN`, so the extra capability is a harmless no-op on nft hosts.
 
 ## Sandbox namespaces are missing from `ip netns list`
 
