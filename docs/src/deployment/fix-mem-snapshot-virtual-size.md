@@ -36,8 +36,23 @@ file，于是拒绝加载。链路（一个偏小的数值被层层沿用）：
    触碰到地址空间顶端时，`st_size < mem_size_mib`。
 2. `mem_virtual_size = metadata(&mem.bin).len()` 取到的就是这个偏小的 `st_size`。
 3. 打包成 overlaybd 层时，层的 `virtual_size` **同样**取自该文件大小 → 层的虚拟大小偏小。
-4. resume 时内存 ublk 设备大小 = 快照 manifest 里记录的 `mem_virtual_size` → 设备 < 1024 MiB。
+4. resume 时内存 ublk 设备大小 = 快照 manifest 里记录的 `mem_virtual_size` → 设备偏小。
 5. Firecracker 需要一个覆盖完整 guest RAM 的 backing file → 报「内存区域总和超过文件最大偏移」。
+
+### 关键：guest RAM 不是全局配置值
+
+补齐时用的「完整 guest RAM」**不能**取全局配置 `machine.mem_size_mib`（默认 1024）。template build
+走 **fresh** 启动，`factory.rs` 会把 `config.mem_size_mib` 覆盖为本次 build 请求的内存
+（`build_spec.resources.memory_mib`，实测常为 2048 MiB，`mem.bin` 因此约 2 GiB）；只有未显式指定时
+才回退到全局配置。因此权威 RAM 尺寸必须取自 **沙箱自身的启动配置**，而非全局配置：
+
+- **Fresh** 启动：`LaunchMode::Fresh(FirecrackerSandboxConfig).mem_size_mib`（build 覆盖后的真值）。
+- **Resume** 启动：上一份快照的 `FirecrackerSnapshotConfig.mem_virtual_size`（字节，本修法落地后即完整 RAM）。
+
+> 若误取全局配置（1024），而实际启动内存是 2048，`mem.bin`（2 GiB）就会 **大于** 误取的
+> `expected_size`（1 GiB），触发下文的一致性断言并报
+> `mem snapshot (2147483648 bytes) is larger than configured guest RAM (1073741824 bytes)`——
+> 这恰好证明断言有效，也证明真值应从沙箱自身的启动配置取。
 
 ### 为什么补丁二进制没这个问题
 
@@ -54,9 +69,9 @@ file，于是拒绝加载。链路（一个偏小的数值被层层沿用）：
 在 `snapshot_memory_to_overlaybd` 的 `else` 分支中，打包 overlaybd 层 **之前** 把稀疏 `mem.bin`
 补齐到完整 guest RAM 大小，并以该完整大小作为 `mem_virtual_size` 返回：
 
-1. **权威 RAM 尺寸**：`expected_size = ConfigManager::global_config().machine.mem_size_mib * 1024 * 1024`。
-   这与 guest 启动时 `set_machine_config` 使用的 `mem_size_mib` 同源，天然一致，也与
-   `direct_overlaybd = true` 使用的 `memory_size` 同源。
+1. **权威 RAM 尺寸**：`expected_size = self.launch.guest_ram_bytes()`，取自沙箱 **自身的启动配置**
+   （Fresh → 覆盖后的 `mem_size_mib`，Resume → 快照的 `mem_virtual_size`），**不是**全局配置
+   `machine.mem_size_mib`。这与 guest 启动时 `set_machine_config` 使用的内存尺寸同源，天然一致。
 2. **一致性断言**：`ensure!(actual_size <= expected_size, ...)`。若快照文件比配置的 guest RAM 还大，
    说明快照与机器内存尺寸不一致，直接报错，**不静默截断**。
 3. **补齐稀疏文件**：`actual_size < expected_size` 时用 `File::set_len(expected_size)` 把 `mem.bin`
@@ -66,7 +81,26 @@ file，于是拒绝加载。链路（一个偏小的数值被层层沿用）：
 4. **返回完整大小**：返回 `expected_size` 作为 `mem_virtual_size`，使 manifest 记录的虚拟大小 =
    完整 guest RAM，resume 时创建的内存 ublk 设备即为完整 RAM。
 
-### 关键代码（`else` 分支）
+### 关键代码
+
+先在 `impl LaunchMode` 里加一个按启动模式返回 guest RAM 的辅助方法：
+
+```rust
+/// Guest RAM in bytes for the currently launched VM.
+///
+/// A fresh boot's memory size is `mem_size_mib` (which the template builder
+/// overrides with the build spec's requested memory, so this is not the
+/// global config value). A resumed VM keeps the memory size recorded in the
+/// snapshot it restored from.
+fn guest_ram_bytes(&self) -> u64 {
+    match self {
+        LaunchMode::Fresh(config) => config.mem_size_mib as u64 * 1024 * 1024,
+        LaunchMode::Resume(config) => config.mem_virtual_size,
+    }
+}
+```
+
+然后在 `snapshot_memory_to_overlaybd` 的 `else` 分支：
 
 ```rust
 } else {
@@ -79,10 +113,10 @@ file，于是拒绝加载。链路（一个偏小的数值被层层沿用）：
     // 通常小于完整 guest RAM。resume 时作为 file backend 交给 Firecracker 的
     // 内存镜像必须覆盖 vm_state.bin 声明的完整 guest RAM，否则报
     // "Total sum of memory regions exceeds largest possible file offset"。
-    // 打包前把稀疏文件补齐到完整机器内存大小（与 set_machine_config 同源）；
+    // 打包前把稀疏文件补齐到完整机器内存大小。RAM 尺寸取自沙箱自身的启动
+    // 配置（fresh 时 template builder 覆盖过 mem_size_mib，故不能用全局 config）；
     // 补出的区域保持 hole（读为 0），不膨胀 overlaybd 层。
-    let expected_size =
-        ConfigManager::global_config().machine.mem_size_mib as u64 * 1024 * 1024;
+    let expected_size = self.launch.guest_ram_bytes();
     let actual_size = tokio::fs::metadata(&mem_path)
         .await
         .with_context(|| format!("stat mem snapshot: {}", mem_path.display()))?
@@ -144,8 +178,8 @@ aenv pull ubuntu:22.04 --name ubuntu
 aenv start ubuntu      # 应能 resume 进入交互 shell，不再报 memory regions 错误
 ```
 
-佐证根因（改前，只读操作）：查看失败沙箱的内存镜像配置里记录的 `virtual_size`，若 `< 1073741824`
-（1 GiB）即证实内存设备偏小：
+佐证根因（改前，只读操作）：查看失败沙箱的内存镜像配置里记录的 `virtual_size`，若它 **小于本次
+build 请求的内存**（例如请求 2048 MiB 时应为 2147483648，却记录了偏小的值）即证实内存设备偏小：
 
 ```bash
 sudo find /var/lib/aenv/snapshot-local-cache -name image.json -path '*/memory/*' \

@@ -743,13 +743,14 @@ impl FirecrackerSandbox {
             // path hands Firecracker as a file backend must cover the whole
             // guest RAM the restored `vm_state.bin` declares, otherwise the load
             // fails with "Total sum of memory regions exceeds largest possible
-            // file offset". Pad the sparse file up to the full machine memory
-            // size (same source as `set_machine_config`) before packaging so the
-            // overlaybd layer's virtual size equals guest RAM; the padded region
-            // stays a hole (reads as zero, matching untouched pages) and does not
-            // inflate the sealed layer.
-            let expected_size =
-                ConfigManager::global_config().machine.mem_size_mib as u64 * 1024 * 1024;
+            // file offset". Pad the sparse file up to the launched VM's guest
+            // RAM before packaging so the overlaybd layer's virtual size equals
+            // guest RAM; the padded region stays a hole (reads as zero, matching
+            // untouched pages) and does not inflate the sealed layer. The size
+            // comes from the sandbox's own launch config (not the global config)
+            // because the template builder overrides `mem_size_mib` with the
+            // build spec's requested memory.
+            let expected_size = self.launch.guest_ram_bytes();
             let actual_size = tokio::fs::metadata(&mem_path)
                 .await
                 .with_context(|| format!("stat mem snapshot: {}", mem_path.display()))?
@@ -1770,6 +1771,19 @@ impl LaunchMode {
         match self {
             LaunchMode::Fresh(config) => &config.common,
             LaunchMode::Resume(config) => &config.common,
+        }
+    }
+
+    /// Guest RAM in bytes for the currently launched VM.
+    ///
+    /// A fresh boot's memory size is `mem_size_mib` (which the template builder
+    /// overrides with the build spec's requested memory, so this is not the
+    /// global config value). A resumed VM keeps the memory size recorded in the
+    /// snapshot it restored from.
+    fn guest_ram_bytes(&self) -> u64 {
+        match self {
+            LaunchMode::Fresh(config) => config.mem_size_mib as u64 * 1024 * 1024,
+            LaunchMode::Resume(config) => config.mem_virtual_size,
         }
     }
 
