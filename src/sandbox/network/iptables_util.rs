@@ -106,9 +106,17 @@ fn build_restore_script(commands: &[IptablesRestoreCommand]) -> String {
 
 fn apply_restore_script(script: &str) -> Result<()> {
     let mut command = Command::new("iptables-restore");
+    // The legacy iptables backend (xtables-legacy) needs CAP_SYS_ADMIN in
+    // addition to CAP_NET_ADMIN to initialize the `filter`/`nat` tables; the
+    // nft backend only needs CAP_NET_ADMIN. Delegating both keeps the child
+    // working on legacy-only hosts (e.g. openEuler with Docker/K8s) while
+    // remaining a no-op on nft hosts. The server already holds CAP_SYS_ADMIN.
     crate::privileges::configure_std_command_capabilities(
         &mut command,
-        &[crate::privileges::CAP_NET_ADMIN],
+        &[
+            crate::privileges::CAP_NET_ADMIN,
+            crate::privileges::CAP_SYS_ADMIN,
+        ],
     );
     let mut child = command
         .arg("--noflush")
