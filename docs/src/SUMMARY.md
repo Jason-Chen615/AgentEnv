@@ -15,6 +15,7 @@
 - [Manual Compile (Single Node)](./deployment/manual-compile.md)
 - [openEuler 24.03 (Source Build, Single Node)](./deployment/openeuler-24.03.md)
 - [aarch64 Guest Kernel (Kunpeng / ARM64)](./deployment/aarch64-guest-kernel.md)
+- [修复：内存快照虚拟大小不匹配 (resume 400)](./deployment/fix-mem-snapshot-virtual-size.md)
 
 # Configuration
 

@@ -1,0 +1,167 @@
+# 修复：resume 报「Total sum of memory regions exceeds largest possible file offset」
+
+本文说明一处 **源码改动**：修复在 **纯上游 Firecracker v1.15.1**（未打 AgentENV
+`1.15.1-patch-v1` 补丁，常见于 aarch64 / 鲲鹏部署）上、当 `[memory_snapshot].direct_overlaybd = false`
+时，`aenv start` 恢复（resume）快照失败的问题。
+
+- 改动文件：[`src/sandbox/firecracker/sandbox.rs`](../../../src/sandbox/firecracker/sandbox.rs)
+  的 `snapshot_memory_to_overlaybd`（`else` 分支）。
+- 性质：**源码改动**（非配置 / 非运维），需要重新编译 `server` 并替换二进制、重启服务后生效。
+- 影响面：仅 `direct_overlaybd = false` 路径；`direct_overlaybd = true`（补丁二进制）路径不受影响。
+
+---
+
+## 症状
+
+template build 成功，但 `aenv start`（resume 路径）报：
+
+```
+400 Bad Request - Load snapshot error: Failed to restore from snapshot:
+Failed to load guest memory: Error creating guest memory from file:
+Failed to restore guest memory: Total sum of memory regions exceeds largest possible file offset
+```
+
+错误发生在 `load_snapshot_file` 把内存 ublk 设备当作 file backend 交给 Firecracker 恢复时。
+
+---
+
+## 根因
+
+在 `direct_overlaybd = false` 分支下，交给 Firecracker 的内存镜像 **比 guest RAM 小**。Firecracker
+从 `vm_state.bin` 得知 guest RAM = `mem_size_mib`（默认 1024 MiB），却拿到一个小于该尺寸的 backing
+file，于是拒绝加载。链路（一个偏小的数值被层层沿用）：
+
+1. `create_snapshot` 向 Firecracker 请求的是 **diff** 快照（`SnapshotType::Diff`）。diff 的 `mem.bin`
+   是稀疏文件，其 **表观大小 `st_size` 只到最高一个 present page 的偏移**，而非完整 RAM——guest 没有
+   触碰到地址空间顶端时，`st_size < mem_size_mib`。
+2. `mem_virtual_size = metadata(&mem.bin).len()` 取到的就是这个偏小的 `st_size`。
+3. 打包成 overlaybd 层时，层的 `virtual_size` **同样**取自该文件大小 → 层的虚拟大小偏小。
+4. resume 时内存 ublk 设备大小 = 快照 manifest 里记录的 `mem_virtual_size` → 设备 < 1024 MiB。
+5. Firecracker 需要一个覆盖完整 guest RAM 的 backing file → 报「内存区域总和超过文件最大偏移」。
+
+### 为什么补丁二进制没这个问题
+
+`direct_overlaybd = true`（AgentENV 补丁版 Firecracker）走的是 dirty-memory-ranges 路径，用
+`dirty_ranges.memory_size`（**完整** guest RAM）作为内存层的虚拟大小，因此设备尺寸恒等于 guest RAM。
+
+标准回退路径（`direct_overlaybd = false`）原本是按 **Full** 快照（`mem.bin` 表观大小 = 完整 RAM）
+设计的，但代码却请求了 **Diff** 快照，二者不匹配，才暴露出这个尺寸偏小问题。
+
+---
+
+## 修复方案
+
+在 `snapshot_memory_to_overlaybd` 的 `else` 分支中，打包 overlaybd 层 **之前** 把稀疏 `mem.bin`
+补齐到完整 guest RAM 大小，并以该完整大小作为 `mem_virtual_size` 返回：
+
+1. **权威 RAM 尺寸**：`expected_size = ConfigManager::global_config().machine.mem_size_mib * 1024 * 1024`。
+   这与 guest 启动时 `set_machine_config` 使用的 `mem_size_mib` 同源，天然一致，也与
+   `direct_overlaybd = true` 使用的 `memory_size` 同源。
+2. **一致性断言**：`ensure!(actual_size <= expected_size, ...)`。若快照文件比配置的 guest RAM 还大，
+   说明快照与机器内存尺寸不一致，直接报错，**不静默截断**。
+3. **补齐稀疏文件**：`actual_size < expected_size` 时用 `File::set_len(expected_size)` 把 `mem.bin`
+   扩展到完整 RAM。补出的区域是 **hole**（读为 0，与「未写页」语义一致），因此：
+   - 不占用额外磁盘（ext4 稀疏扩展）；
+   - `create_mappings_from_sparse` 扫描时不会为零区生成 data 段，产物 overlaybd 层大小不膨胀。
+4. **返回完整大小**：返回 `expected_size` 作为 `mem_virtual_size`，使 manifest 记录的虚拟大小 =
+   完整 guest RAM，resume 时创建的内存 ublk 设备即为完整 RAM。
+
+### 关键代码（`else` 分支）
+
+```rust
+} else {
+    let mem_path = snapshot_dir.join("mem.bin");
+    self.fc_instance
+        .create_snapshot(vm_state_path, &mem_path)
+        .await?;
+
+    // Firecracker 的 diff mem.bin 是稀疏文件，表观大小只到最高 present page，
+    // 通常小于完整 guest RAM。resume 时作为 file backend 交给 Firecracker 的
+    // 内存镜像必须覆盖 vm_state.bin 声明的完整 guest RAM，否则报
+    // "Total sum of memory regions exceeds largest possible file offset"。
+    // 打包前把稀疏文件补齐到完整机器内存大小（与 set_machine_config 同源）；
+    // 补出的区域保持 hole（读为 0），不膨胀 overlaybd 层。
+    let expected_size =
+        ConfigManager::global_config().machine.mem_size_mib as u64 * 1024 * 1024;
+    let actual_size = tokio::fs::metadata(&mem_path)
+        .await
+        .with_context(|| format!("stat mem snapshot: {}", mem_path.display()))?
+        .len();
+    ensure!(
+        actual_size <= expected_size,
+        "mem snapshot ({actual_size} bytes) is larger than configured guest RAM \
+         ({expected_size} bytes); snapshot and machine memory size are inconsistent"
+    );
+    if actual_size < expected_size {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&mem_path)
+            .await
+            .with_context(|| {
+                format!("open mem snapshot for padding: {}", mem_path.display())
+            })?;
+        file.set_len(expected_size).await.with_context(|| {
+            format!(
+                "pad mem snapshot to {expected_size} bytes: {}",
+                mem_path.display()
+            )
+        })?;
+    }
+
+    let mem_layer_path = convert_sparse_mem_to_overlaybd(&mem_path, &mem_overlaybd_dir)
+        .await
+        .context("convert mem snapshot to overlaybd layer")?;
+    Ok((mem_layer_path, expected_size))
+}
+```
+
+> 该分支还需在文件顶部把 anyhow 引入改为 `use anyhow::{bail, ensure, Context, Result};`（新增
+> `ensure`）。
+
+### 为何不选「Diff → Full」
+
+另一种改法是把 `create_snapshot` 的 `snapshot_type` 从 `Diff` 改为 `Full`——Full 快照的 `mem.bin`
+表观大小即完整 RAM，无需补齐。但当前无父层的单机冒烟两者等价，而 `Diff → Full` 会影响 **未来增量
+内存快照链** 的语义（父层叠加依赖 diff）。因此本次采用「补齐 `mem_virtual_size`」方案：局部、不改
+快照类型、对增量链无副作用。
+
+---
+
+## 验证
+
+改动后重新编译并替换二进制、重启服务：
+
+```bash
+make build-server-release
+sudo install -m 0755 target/release/server /usr/local/bin/server
+sudo systemctl restart aenv
+```
+
+冒烟：
+
+```bash
+aenv pull ubuntu:22.04 --name ubuntu
+aenv start ubuntu      # 应能 resume 进入交互 shell，不再报 memory regions 错误
+```
+
+佐证根因（改前，只读操作）：查看失败沙箱的内存镜像配置里记录的 `virtual_size`，若 `< 1073741824`
+（1 GiB）即证实内存设备偏小：
+
+```bash
+sudo find /var/lib/aenv/snapshot-local-cache -name image.json -path '*/memory/*' \
+  -exec sh -c 'echo "== {} =="; grep -o "\"virtual_size\"[^,]*" "{}"' \;
+```
+
+---
+
+## 与其它 aarch64 / openEuler 修复的关系
+
+本修复是「纯上游 Firecracker v1.15.1（缺 `1.15.1-patch-v1` 补丁）」这一根因链上的最后一环，与以下
+修复共同构成鲲鹏 / openEuler 单节点可跑通的完整链条：
+
+- `unknown field direct`（drive 400）——见 openEuler 部署文档的 Firecracker `direct` 字段说明。
+- `timed out waiting for envd`（tools 镜像 aarch64 busybox 损坏）——见
+  [aarch64 Guest Kernel](./aarch64-guest-kernel.md)。
+- `missing field mem_file_path`（state-only 快照依赖补丁二进制）——通过设置
+  `[memory_snapshot].direct_overlaybd = false` 规避。
+- **本文**：`direct_overlaybd = false` 后 resume 内存尺寸不匹配——本源码改动修复。

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use firecracker_client::models::drive::IoEngine;
 use nix::libc;
@@ -736,15 +736,51 @@ impl FirecrackerSandbox {
                 .create_snapshot(vm_state_path, &mem_path)
                 .await?;
 
-            // Convert the sparse diff mem snapshot to an overlaybd layer.
-            let mem_virtual_size = tokio::fs::metadata(&mem_path)
+            // Firecracker's diff `mem.bin` is a sparse file whose apparent size
+            // (`st_size`) only reaches the highest present page, so it is
+            // typically smaller than full guest RAM when the guest never
+            // touched the top of its address space. The memory image the resume
+            // path hands Firecracker as a file backend must cover the whole
+            // guest RAM the restored `vm_state.bin` declares, otherwise the load
+            // fails with "Total sum of memory regions exceeds largest possible
+            // file offset". Pad the sparse file up to the full machine memory
+            // size (same source as `set_machine_config`) before packaging so the
+            // overlaybd layer's virtual size equals guest RAM; the padded region
+            // stays a hole (reads as zero, matching untouched pages) and does not
+            // inflate the sealed layer.
+            let expected_size =
+                ConfigManager::global_config().machine.mem_size_mib as u64 * 1024 * 1024;
+            let actual_size = tokio::fs::metadata(&mem_path)
                 .await
                 .with_context(|| format!("stat mem snapshot: {}", mem_path.display()))?
                 .len();
+            ensure!(
+                actual_size <= expected_size,
+                "mem snapshot ({actual_size} bytes) is larger than configured guest RAM \
+                 ({expected_size} bytes); snapshot and machine memory size are inconsistent"
+            );
+            if actual_size < expected_size {
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&mem_path)
+                    .await
+                    .with_context(|| {
+                        format!("open mem snapshot for padding: {}", mem_path.display())
+                    })?;
+                file.set_len(expected_size).await.with_context(|| {
+                    format!(
+                        "pad mem snapshot to {expected_size} bytes: {}",
+                        mem_path.display()
+                    )
+                })?;
+            }
+
+            // Convert the sparse diff mem snapshot to an overlaybd layer. The
+            // layer's virtual size is derived from the (now padded) file size.
             let mem_layer_path = convert_sparse_mem_to_overlaybd(&mem_path, &mem_overlaybd_dir)
                 .await
                 .context("convert mem snapshot to overlaybd layer")?;
-            Ok((mem_layer_path, mem_virtual_size))
+            Ok((mem_layer_path, expected_size))
         }
     }
 
