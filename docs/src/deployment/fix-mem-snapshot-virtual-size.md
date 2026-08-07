@@ -171,12 +171,37 @@ sudo install -m 0755 target/release/server /usr/local/bin/server
 sudo systemctl restart aenv
 ```
 
-冒烟：
+### 关键：换二进制后必须重建模板，否则 resume 仍报同一错误
 
-```bash
-aenv pull ubuntu:22.04 --name ubuntu
-aenv start ubuntu      # 应能 resume 进入交互 shell，不再报 memory regions 错误
-```
+内存层是在 **build / pull 时一次性封存**的：`aenv pull <image> --name X` 本身就是一次模板 build
+（fresh 启动 → 采集内存 → 封成 `managed-layers/*.overlaybd.commit`），之后每次 `aenv start X`
+都只是 **resume** 已封存的层，**从不重新采集内存**。而 resume 时内存 ublk 设备的字节大小取自
+**内存 overlaybd 层的固有 `virtual_size`（LSMT trailer）**——它在打包 `mem.bin` 时就已写死。
+
+因此：**仅替换 `server` 二进制不会修复已经 build 出来的旧模板**——旧模板那层 undersized 的内存层
+会被原样复用，`aenv start` 继续报 `Total sum of memory regions exceeds largest possible file offset`。
+若替换二进制后仍报错，按以下两步排查，缺一不可：
+
+1. **确认跑的确实是重编后的二进制**（最常见的“假修复”）：
+
+   ```bash
+   ls -l /usr/local/bin/server
+   md5sum /usr/local/bin/server target/release/server   # 两者应一致
+   systemctl show -p ActiveEnterTimestamp aenv           # 重启时间应晚于替换二进制的时间
+   ```
+
+2. **删除并用新二进制重建模板**（旧模板的内存层永久偏小，只能重建）：
+
+   ```bash
+   aenv template rm ubuntu               # 删 alias / record / snapshots 目录
+   aenv pull ubuntu:22.04 --name ubuntu  # 用新代码重新采集并封存内存层（生成新 snapshot_id）
+   aenv start ubuntu                     # 这次 resume 的是补齐后的新层，应进交互 shell
+   ```
+
+   > 新 build 生成新的 `snapshot_id`，补齐后的内存层落在新的 `snapshots/{new_id}/` 与
+   > `managed-layers/{digest}.overlaybd.commit` 下，别名 `ubuntu` 自动重新指向它，无需手删旧层。
+   > 若要彻底清理：旧 `managed-layers/*.overlaybd.commit`（内容寻址、共享，仅在无其它快照引用时可删）、
+   > 以及派生缓存 `/var/lib/aenv/snapshot-local-cache/runtime/{old_snapshot_id}/`。
 
 佐证根因（改前，只读操作）：查看失败沙箱的内存镜像配置里记录的 `virtual_size`，若它 **小于本次
 build 请求的内存**（例如请求 2048 MiB 时应为 2147483648，却记录了偏小的值）即证实内存设备偏小：
